@@ -1,0 +1,321 @@
+name: probe upload-artifact v7 trace hook
+
+on:
+  push:
+    branches:
+      - test/upload-trace-hook
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: linux-aarch64-310p-2-lab
+    timeout-minutes: 20
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.2.0_20260928212200-310p-ubuntu22.04-py3.12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: prepare hook and artifact
+        run: |
+          mkdir -p /tmp/upload-trace
+          cat > /tmp/upload-trace/upload-trace.cjs <<'UPLOAD_TRACE_EOF'
+          'use strict';
+
+          // Read-only Node preload for actions/upload-artifact.
+          // Activated only in the upload-artifact process; it never changes request behavior.
+
+          (() => {
+            const PREFIX = '[upload-trace]';
+            const argv1 = String(process.argv[1] || '').replace(/\\/g, '/');
+            const actionPath = String(process.env.GITHUB_ACTION_PATH || '').replace(/\\/g, '/');
+            const actionRepo = process.env.GITHUB_ACTION_REPOSITORY || '';
+            const activated =
+              actionRepo === 'actions/upload-artifact' ||
+              /(?:^|\/)upload-artifact(?:\/|$)/.test(argv1) ||
+              /(?:^|\/)upload-artifact(?:\/|$)/.test(actionPath);
+            if (!activated) return;
+          
+            const safe = (fn, fallback) => {
+              try {
+                const v = fn();
+                return v === undefined ? fallback : v;
+              } catch {
+                return fallback;
+              }
+            };
+            const log = (event, fields) => {
+              try {
+                process.stdout.write(`${PREFIX} ${new Date().toISOString()} ${event} ${JSON.stringify(fields)}\n`);
+              } catch {}
+            };
+            const errInfo = (err) => {
+              if (!err) return undefined;
+              return {
+                name: safe(() => err.name),
+                code: safe(() => err.code),
+                message: safe(() => String(err.message || err).slice(0, 300)),
+              };
+            };
+            const addr = (socket) => ({
+              remote: safe(() => (socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort}` : undefined)),
+              local: safe(() => (socket.localAddress ? `${socket.localAddress}:${socket.localPort}` : undefined)),
+            });
+            const sockState = (socket) => {
+              if (!socket) return null;
+              return {
+                ...addr(socket),
+                connecting: safe(() => socket.connecting),
+                authorized: safe(() => socket.authorized),
+                destroyed: safe(() => socket.destroyed),
+                bytesWritten: safe(() => socket.bytesWritten),
+                bytesRead: safe(() => socket.bytesRead),
+                writableLength: safe(() => socket.writableLength),
+                writeQueueSize: safe(() => socket._handle && socket._handle.writeQueueSize),
+                localPort: safe(() => socket.localPort),
+              };
+            };
+          
+            const https = require('node:https');
+            const dns = require('node:dns');
+            log('activate', {
+              pid: process.pid,
+              node: process.version,
+              platform: process.platform,
+              arch: process.arch,
+              script: argv1.slice(-120),
+              actionRepo: actionRepo || undefined,
+              dnsServers: safe(() => dns.getServers(), []),
+              proxy: {
+                http: !!(process.env.HTTP_PROXY || process.env.http_proxy),
+                https: !!(process.env.HTTPS_PROXY || process.env.https_proxy),
+                noProxy: !!(process.env.NO_PROXY || process.env.no_proxy),
+              },
+            });
+          
+            let reqSeq = 0;
+            let sockSeq = 0;
+            const active = new Map();
+            const socketIds = new WeakMap();
+            let heartbeat = null;
+          
+            const startHeartbeat = () => {
+              if (heartbeat) return;
+              heartbeat = setInterval(() => {
+                const now = Date.now();
+                for (const st of active.values()) {
+                  try {
+                    log('heartbeat', {
+                      id: st.id,
+                      age_ms: now - st.t0,
+                      method: st.method,
+                      host: st.host,
+                      port: st.port,
+                      contentLength: st.contentLength,
+                      req: {
+                        writableLength: safe(() => st.req.writableLength),
+                        writableEnded: safe(() => st.req.writableEnded),
+                        writableFinished: safe(() => st.req.writableFinished),
+                        destroyed: safe(() => st.req.destroyed),
+                      },
+                      socket: sockState(st.socket),
+                    });
+                  } catch {}
+                }
+              }, 5000);
+              safe(() => heartbeat.unref());
+            };
+            const stopHeartbeatIfIdle = () => {
+              if (heartbeat && active.size === 0) {
+                clearInterval(heartbeat);
+                heartbeat = null;
+              }
+            };
+          
+            const requestInfo = (args) => {
+              let url = null;
+              let opts = {};
+              if (typeof args[0] === 'string' || args[0] instanceof URL) {
+                url = safe(() => new URL(String(args[0])), null);
+                if (args[1] && typeof args[1] === 'object' && !(args[1] instanceof Function)) opts = args[1];
+              } else if (args[0] && typeof args[0] === 'object') {
+                opts = args[0];
+              }
+              let hostname = opts.hostname || (url && url.hostname);
+              if (!hostname && opts.host) {
+                const h = String(opts.host);
+                const idx = h.lastIndexOf(':');
+                hostname = idx > 0 && !h.includes(']') ? h.slice(0, idx) : h;
+              }
+              let port = opts.port || (url && url.port);
+              if (!port) port = opts.protocol === 'http:' || (url && url.protocol === 'http:') ? 80 : 443;
+              let headers = opts.headers || {};
+              let contentLength;
+              try {
+                for (const k of Object.keys(headers)) {
+                  if (k.toLowerCase() === 'content-length') contentLength = headers[k];
+                }
+              } catch {}
+              return {
+                method: opts.method || 'GET',
+                host: hostname || 'unknown',
+                port,
+                contentLength,
+              };
+            };
+          
+            const trackSocket = (socket, reqId) => {
+              let sid = socketIds.get(socket);
+              if (sid) {
+                log('socket_reuse', { id: reqId, sid, ...addr(socket) });
+                return;
+              }
+              sid = ++sockSeq;
+              socketIds.set(socket, sid);
+              const s0 = Date.now();
+              log('socket_new', { id: reqId, sid, ...addr(socket), connecting: safe(() => socket.connecting), reusedHint: !safe(() => socket.connecting) });
+              socket.on('lookup', (err, address, family, host) => {
+                log('dns_lookup', {
+                  id: reqId,
+                  sid,
+                  host,
+                  address,
+                  family,
+                  dt_ms: Date.now() - s0,
+                  error: errInfo(err),
+                });
+              });
+              socket.on('connect', () => {
+                log('tcp_connect', {
+                  id: reqId,
+                  sid,
+                  ...addr(socket),
+                  dt_ms: Date.now() - s0,
+                });
+              });
+              socket.on('secureConnect', () => {
+                log('tls_handshake', {
+                  id: reqId,
+                  sid,
+                  ...addr(socket),
+                  dt_ms: Date.now() - s0,
+                  protocol: safe(() => socket.getProtocol()),
+                  cipher: safe(() => socket.getCipher() && socket.getCipher().name),
+                  alpn: safe(() => socket.alpnProtocol),
+                  authorized: safe(() => socket.authorized),
+                  authorizationError: safe(() => socket.authorizationError && String(socket.authorizationError)),
+                });
+              });
+              socket.on('timeout', () => {
+                log('socket_timeout', { id: reqId, sid, dt_ms: Date.now() - s0, ...addr(socket) });
+              });
+              socket.on('error', (err) => {
+                log('socket_error', { id: reqId, sid, dt_ms: Date.now() - s0, ...addr(socket), error: errInfo(err) });
+              });
+              socket.on('close', (hadError) => {
+                log('socket_close', {
+                  id: reqId,
+                  sid,
+                  dt_ms: Date.now() - s0,
+                  hadError,
+                  bytesWritten: safe(() => socket.bytesWritten),
+                  bytesRead: safe(() => socket.bytesRead),
+                });
+              });
+            };
+          
+            const attach = (req, info, entry) => {
+              const id = ++reqSeq;
+              const t0 = Date.now();
+              const st = { id, t0, req, socket: null, ...info, entry };
+              active.set(id, st);
+              startHeartbeat();
+              log('req_start', { id, by: entry, ...info });
+              req.on('socket', (socket) => {
+                st.socket = socket;
+                log('socket_assigned', {
+                  id,
+                  ...addr(socket),
+                  connecting: safe(() => socket.connecting),
+                  authorized: safe(() => socket.authorized),
+                  destroyed: safe(() => socket.destroyed),
+                });
+                trackSocket(socket, id);
+              });
+              req.on('finish', () => {
+                log('req_finish', {
+                  id,
+                  dt_ms: Date.now() - t0,
+                  socket: sockState(st.socket),
+                });
+              });
+              req.on('response', (res) => {
+                const headers = res.headers || {};
+                const keep = {};
+                for (const k of ['content-length', 'content-type', 'x-ms-request-id', 'x-ms-version', 'etag', 'retry-after', 'server']) {
+                  if (headers[k] !== undefined) keep[k] = headers[k];
+                }
+                log('http_response', {
+                  id,
+                  status: res.statusCode,
+                  statusMessage: res.statusMessage,
+                  headers: keep,
+                  dt_ms: Date.now() - t0,
+                  socket: sockState(st.socket),
+                });
+                res.on('end', () => log('res_end', { id, dt_ms: Date.now() - t0 }));
+                res.on('error', (err) => log('res_error', { id, dt_ms: Date.now() - t0, error: errInfo(err) }));
+              });
+              req.on('timeout', () => {
+                log('req_timeout', { id, dt_ms: Date.now() - t0, socket: sockState(st.socket) });
+              });
+              req.on('error', (err) => {
+                log('req_error', { id, dt_ms: Date.now() - t0, error: errInfo(err), socket: sockState(st.socket) });
+              });
+              req.on('close', () => {
+                log('req_close', {
+                  id,
+                  dt_ms: Date.now() - t0,
+                  destroyed: safe(() => req.destroyed),
+                  socket: sockState(st.socket),
+                });
+                active.delete(id);
+                stopHeartbeatIfIdle();
+              });
+            };
+          
+            const originalRequest = https.request;
+            const originalGet = https.get;
+            https.request = function uploadTraceRequest(...args) {
+              const req = originalRequest.apply(this, args);
+              try {
+                attach(req, requestInfo(args), 'request');
+              } catch {}
+              return req;
+            };
+            https.get = function uploadTraceGet(...args) {
+              const req = originalGet.apply(this, args);
+              try {
+                attach(req, requestInfo(args), 'get');
+              } catch {}
+              return req;
+            };
+          })();
+          UPLOAD_TRACE_EOF
+          sha256sum /tmp/upload-trace/upload-trace.cjs
+          wc -c /tmp/upload-trace/upload-trace.cjs
+          head -c 1048576 /dev/urandom > /tmp/upload-trace/blob-1m.bin
+          ls -l /tmp/upload-trace
+          env | grep -E '^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy)=' || true
+
+      - name: upload artifact with hook
+        uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require /tmp/upload-trace/upload-trace.cjs
+        with:
+          name: upload-trace-probe
+          path: /tmp/upload-trace/blob-1m.bin
+          retention-days: 1
