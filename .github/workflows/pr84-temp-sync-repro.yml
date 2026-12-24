@@ -1,0 +1,44 @@
+name: pr84-temp-sync-repro
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    runs-on: linux-aarch64-310p-2-lab
+    timeout-minutes: 20
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.2.0_20260928212200-310p-ubuntu22.04-py3.12
+    steps:
+      - name: leave pod-only stale files and fail the step
+        continue-on-error: true
+        run: |
+          echo "RUNNER_TEMP=$RUNNER_TEMP"
+          mkdir -p /__w/_temp/.hidden-dir
+          echo stale > /__w/_temp/pod-only-stale.txt
+          echo hidden > /__w/_temp/.pod-only-hidden
+          echo old > /__w/_temp/.hidden-dir/old.txt
+          ls -la /__w/_temp
+          echo "intentional failure so cpFromPod is skipped"
+          exit 1
+      - name: stale pod files must be cleaned before this step syncs
+        run: |
+          set -e
+          echo "step2 started"
+          ls -la /__w/_temp
+          for f in /__w/_temp/pod-only-stale.txt /__w/_temp/.pod-only-hidden /__w/_temp/.hidden-dir/old.txt; do
+            if [ -e "$f" ]; then
+              echo "FAIL: stale file survived: $f"
+              exit 1
+            fi
+          done
+          echo "PASS: pod-side stale files removed by cleanDestination"
+      - name: subsequent step normal sync
+        run: |
+          set -e
+          echo ok > /__w/_temp/step3-marker.txt
+          test -f /__w/_temp/step3-marker.txt
+          echo "PASS: subsequent step sync works"
